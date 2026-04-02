@@ -1,0 +1,17 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.db
+audit.db
+
+# Node
+node_modules/
+.next/
+pnpm-lock.yaml
+.env
+.env.local
+
+# Others
+.DS_Store
+temp_uploads/

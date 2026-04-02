@@ -1,0 +1,34 @@
+# Web framework — this IS your API server
+fastapi==0.104.1
+uvicorn==0.24.0
+
+# Allows FastAPI to receive file uploads
+python-multipart==0.0.6
+
+# File reading libraries
+PyMuPDF==1.23.6
+python-docx==1.1.0
+openpyxl==3.1.2
+
+# NLP libraries
+spacy==3.7.2
+transformers==4.35.2
+
+# PyTorch — the engine that runs BERT and BART models
+# This is a large download (~800MB) but only happens once
+torch==2.1.0
+
+# Data handling
+numpy==1.24.4
+scikit-learn==1.3.2
+
+# Database for audit logs
+sqlalchemy==2.0.23
+
+# Authentication
+python-jose==3.3.0
+passlib==1.7.4
+bcrypt==4.0.1
+
+# Environment variables (for keeping secrets safe)
+python-dotenv==1.0.0
