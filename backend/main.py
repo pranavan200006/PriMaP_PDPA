@@ -1,191 +1,241 @@
-# backend/main.py
+"""
+Document Sensitivity Analyzer API v3.0
+FastAPI backend — spaCy + BERT NER + BART zero-shot classification
+"""
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import os
+import uuid
+import time
+import logging
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-import shutil, os, uuid, time
+from fastapi.responses import JSONResponse
 
-from services.file_extractor import FileExtractor
+from services.file_extractor         import FileExtractor
 from services.layer1_pattern_matcher import Layer1PatternMatcher
-from services.layer2_nlp_analyzer import Layer2NLPAnalyzer
-from services.layer3_risk_scorer import Layer3RiskScorer
-from services.audit_logger import create_tables, log_analysis, get_recent_logs
+from services.layer2_nlp_analyzer    import Layer2NLPAnalyzer
+from services.layer3_risk_scorer     import Layer3RiskScorer
+from services.audit_logger           import create_tables, log_analysis, get_recent_logs, clear_logs
 
-# ── App initialization ──────────────────────────────────────────────────────
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("main")
+
+# ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(
-    title="Document Sensitivity Analyzer API",
-    description="AI-powered document sensitivity detection using NLP and ML",
-    version="1.0.0"
+    title="Document Sensitivity Analyzer",
+    description=(
+        "AI-powered document sensitivity detection using spaCy NER, "
+        "BERT NER, and BART zero-shot classification. "
+        "Three-layer pipeline: pattern matching → NLP analysis → risk scoring."
+    ),
+    version="3.0.0",
 )
 
-# CORS allows your React frontend (running on port 3000) to talk to
-# this backend (running on port 8000). Without this, browsers block the request.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://localhost:5173", "http://localhost:5174"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Allowed file types and their size limit (10MB)
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".txt"}
-MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10MB
+ALLOWED_EXTENSIONS  = {".pdf", ".docx", ".xlsx", ".xls", ".txt", ".csv"}
+MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024   # 20 MB
+UPLOAD_DIR          = "temp_uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# ── Service initialization ──────────────────────────────────────────────────
-# These run ONCE when the server starts.
-# Loading AI models is slow (30-60 seconds), so we load them at startup
-# and reuse them for every request — not reload them each time.
-print("Initializing services... please wait.")
+# ── Service initialisation ────────────────────────────────────────────────────
+logger.info("=" * 60)
+logger.info("Initialising Document Sensitivity Analyzer v3.0 …")
+logger.info("=" * 60)
 
 extractor = FileExtractor()
 layer1    = Layer1PatternMatcher("data/sensitive_keywords.json")
-layer2    = Layer2NLPAnalyzer()   # This takes 1-2 minutes on first run
+layer2    = Layer2NLPAnalyzer()      # loads spaCy + BERT + BART (~3-5 min first run)
 layer3    = Layer3RiskScorer()
-
-# Create the audit log database table if it doesn't exist
 create_tables()
 
-UPLOAD_DIR = "temp_uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+logger.info("All services ready. API is live on http://127.0.0.1:8000")
 
-print("All services ready. API is live.")
 
-# ── Routes ──────────────────────────────────────────────────────────────────
+# ── Global error handler ──────────────────────────────────────────────────────
+@app.exception_handler(Exception)
+async def global_error_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled error [{request.url}]: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "An unexpected error occurred. Please try again."},
+    )
 
-@app.get("/")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ROUTES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@app.get("/", tags=["Health"])
 def root():
-    return {"message": "Document Sensitivity Analyzer API is running."}
+    return {
+        "status": "running",
+        "version": "3.0.0",
+        "models": ["spaCy en_core_web_lg", "dslim/bert-base-NER", "facebook/bart-large-mnli"],
+        "supported_formats": list(ALLOWED_EXTENSIONS),
+    }
 
 
-@app.post("/analyze")
+@app.get("/health", tags=["Health"])
+def health():
+    return {"status": "healthy", "version": "3.0.0"}
+
+
+@app.post("/analyze", tags=["Analysis"])
 async def analyze_document(file: UploadFile = File(...)):
     """
-    Main analysis endpoint.
-    Accepts any supported document, runs it through all 3 layers,
-    and returns a complete risk report.
+    Analyze a document for sensitive content.
+
+    Supported formats: PDF, DOCX, XLSX, XLS, TXT, CSV (max 20 MB).
+
+    Returns a complete risk report with:
+    - Risk score 0-100
+    - Sensitivity level: LOW / MEDIUM / HIGH
+    - Category breakdown
+    - Top findings with context snippets
+    - Actionable recommendations
+    - Score explanation for audit purposes
     """
-    start_time = time.time()
+    start = time.time()
 
-    # ── Validate the uploaded file ─────────────────────────────────────────
-    extension = os.path.splitext(file.filename)[1].lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
+    # ── Validate extension ────────────────────────────────────────────────────
+    filename = file.filename or "unnamed"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"File type '{extension}' is not supported. "
-                   f"Please upload: PDF, DOCX, XLSX, or TXT."
+            detail=f"File type '{ext}' is not supported. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}.",
         )
 
-    # Read file into memory to check its size before saving
-    file_content = await file.read()
-    if len(file_content) > MAX_FILE_SIZE_BYTES:
+    # ── Read file ─────────────────────────────────────────────────────────────
+    content = await file.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(content) > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=413,
-            detail="File is too large. Maximum allowed size is 10MB."
+            detail=f"File too large. Maximum is {MAX_FILE_SIZE_BYTES // (1024*1024)} MB.",
         )
 
-    # Save file temporarily for processing
-    # We use a UUID to prevent filename collisions if multiple users
-    # upload files at the same time
-    file_id = str(uuid.uuid4())
-    temp_path = os.path.join(UPLOAD_DIR, f"{file_id}{extension}")
-
+    # ── Save to temp dir ──────────────────────────────────────────────────────
+    temp_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}{ext}")
     try:
-        with open(temp_path, "wb") as buffer:
-            buffer.write(file_content)
+        with open(temp_path, "wb") as buf:
+            buf.write(content)
 
-        # ── THE THREE-LAYER PIPELINE ───────────────────────────────────────
+        # ── LAYER 0 — Extract ─────────────────────────────────────────────────
+        text, doc_type = extractor.extract(temp_path)
+        logger.info(f"[{filename}] Extracted {len(text):,} chars | type={doc_type}")
 
-        # Layer 1: Fast regex and keyword detection
-        text = extractor.extract(temp_path)
-        layer1_findings = layer1.analyze(text)
+        # ── LAYER 1 — Pattern matching ────────────────────────────────────────
+        l1_findings = layer1.analyze(text)
+        logger.info(f"[{filename}] L1: {len(l1_findings)} finding types")
 
-        # Layer 2: NLP context enrichment
-        # (makes Layer 1 findings smarter + adds NER-discovered entities)
-        nlp_findings = layer2.analyze(text, layer1_findings)
+        # ── LAYER 2 — NLP (spaCy + BERT + BART) ──────────────────────────────
+        nlp_findings = layer2.analyze(text, l1_findings, doc_type)
+        logger.info(f"[{filename}] L2: {len(nlp_findings)} enriched findings")
 
-        # Layer 3: Risk score calculation and report generation
-        report = layer3.calculate(nlp_findings)
+        # ── LAYER 3 — Risk scoring ────────────────────────────────────────────
+        report = layer3.calculate(nlp_findings, filename=filename, document_type=doc_type)
+        elapsed = round(time.time() - start, 2)
+        logger.info(
+            f"[{filename}] DONE — score={report.total_score} "
+            f"level={report.sensitivity_level} time={elapsed}s"
+        )
 
-        # ── Record in audit log ────────────────────────────────────────────
-        processing_time = time.time() - start_time
+        # ── Audit log ─────────────────────────────────────────────────────────
         log_analysis(
-            filename=file.filename,
-            file_type=extension,
+            filename=filename,
+            file_type=ext,
             risk_score=report.total_score,
             sensitivity_level=report.sensitivity_level,
             total_findings=report.total_findings_count,
             breach_alert=report.data_breach_alert or "",
-            processing_time=processing_time
+            processing_time=elapsed,
         )
 
-        # ── Build and return the API response ─────────────────────────────
+        # ── Build response ────────────────────────────────────────────────────
         return {
-            "status": "success",
-            "filename": file.filename,
-            "processing_time_seconds": round(processing_time, 2),
-            "risk_score": report.total_score,
-            "sensitivity_level": report.sensitivity_level,
-            "color_code": report.color_code,
-            "summary": report.summary,
-            "data_breach_alert": report.data_breach_alert,
-            "recommendations": report.recommendations,
-            "category_breakdown": report.breakdown,
+            "status":                    "success",
+            "filename":                  filename,
+            "detected_document_type":    report.detected_document_type,
+            "processing_time_seconds":   elapsed,
+            "risk_score":                report.total_score,
+            "sensitivity_level":         report.sensitivity_level,
+            "color_code":                report.color_code,
+            "summary":                   report.summary,
+            "score_explanation":         report.score_explanation,
+            "data_breach_alert":         report.data_breach_alert,
+            "recommendations":           report.recommendations,
+            "category_breakdown":        report.breakdown,
             "top_findings": [
                 {
-                    "entity_type": f.entity_type,
-                    "category": f.category,
-                    "matched_text": f.matched_text,
-                    "base_score": f.base_score,
-                    "context_confidence_percent": round(f.context_score * 100, 1),
-                    "adjusted_score": round(f.final_score, 1),
-                    "occurrences": f.count,
-                    "context_snippet": f.context_snippet
+                    "entity_type":             f.entity_type,
+                    "category":                f.category,
+                    "source":                  f.source,
+                    "matched_text":            f.matched_text,
+                    "base_score":              f.base_score,
+                    "context_confidence_pct":  round(f.context_score * 100, 1),
+                    "adjusted_score":          round(f.final_score, 1),
+                    "occurrences":             f.count,
+                    "context_snippet":         f.context_snippet,
                 }
                 for f in report.top_findings
             ],
-            "total_sensitive_items_found": report.total_findings_count
+            "total_sensitive_items_found": report.total_findings_count,
         }
 
     except ValueError as e:
-        # Validation errors (bad file type, no text extracted, etc.)
         raise HTTPException(status_code=422, detail=str(e))
-
+    except HTTPException:
+        raise
     except Exception as e:
-        # Unexpected errors — log them but don't expose internals to the client
-        print(f"Unexpected error analyzing {file.filename}: {str(e)}")
+        logger.error(f"Pipeline error [{filename}]: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail="An internal error occurred during analysis. Please try again."
+            detail="Analysis failed unexpectedly. Please try again.",
         )
-
     finally:
-        # ALWAYS delete the temp file — never store PII on disk longer than needed
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
 
-@app.get("/audit-logs")
-def get_audit_logs():
-    """Returns the 50 most recent document analysis records."""
-    logs = get_recent_logs(50)
+@app.get("/audit-logs", tags=["Audit"])
+def get_audit_logs(limit: int = Query(default=50, ge=1, le=500)):
+    """Returns the most recent document analysis records."""
+    logs = get_recent_logs(limit)
     return {
+        "total":  len(logs),
         "logs": [
             {
-                "id": log.id,
-                "timestamp": log.timestamp.isoformat(),
-                "filename": log.filename,
-                "file_type": log.file_type,
-                "risk_score": log.risk_score,
-                "sensitivity_level": log.sensitivity_level,
-                "total_findings": log.total_findings,
-                "breach_alert": log.breach_alert,
-                "processing_time": log.processing_time_seconds
+                "id":                 log.id,
+                "timestamp":          log.timestamp.isoformat(),
+                "filename":           log.filename,
+                "file_type":          log.file_type,
+                "risk_score":         log.risk_score,
+                "sensitivity_level":  log.sensitivity_level,
+                "total_findings":     log.total_findings,
+                "breach_alert":       log.breach_alert,
+                "processing_time":    log.processing_time_seconds,
             }
             for log in logs
-        ]
+        ],
     }
 
 
-@app.get("/health")
-def health_check():
-    return {"status": "healthy", "version": "1.0.0"}
+@app.delete("/audit-logs", tags=["Audit"])
+def delete_audit_logs():
+    """Clear all audit log records."""
+    cleared = clear_logs()
+    return {"cleared": cleared, "message": f"Removed {cleared} log records."}
